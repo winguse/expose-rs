@@ -23,6 +23,11 @@ jobs:
       - name: Cache Rust build artefacts
         uses: Swatinem/rust-cache@v2
 
+      # The process-level integration tests spawn the real expose-server /
+      # expose-client binaries, so make sure they exist before running tests.
+      - name: Build all binaries
+        run: cargo build --workspace --bins
+
       - name: Run all tests (unit + integration)
         run: cargo test --workspace
 
