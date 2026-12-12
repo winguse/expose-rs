@@ -10,6 +10,8 @@ Options:
   --port <PORT>               Listen port [default: 8080]
   --secret-token <TOKEN>      Secret token path segment [required]
   --max-pending-messages-per-connection <N>      Max DATA frames proxied TCP→tunnel per connection until client ACK (written to upstream TCP) [default: 256]
+  --multi-domain              Route HTTP traffic by Host header to matching WebSocket tunnel domains [default: false]
+  --generate-token <DOMAIN>   Print the HMAC-SHA256 tunnel token for <DOMAIN> and exit
 ```
 
 ## Behavior
@@ -21,8 +23,8 @@ Options:
 
 ## Tunnel Client Management
 
-- Only one tunnel client may be connected at a time.
-- When a new client connects, the previous client's sender is replaced and all tracked connections are cleared.
+- By default (`--multi-domain` off), only one tunnel client may be connected at a time. When a new client connects, the previous client's sender is replaced and all tracked connections are cleared.
+- When `--multi-domain` is enabled, multiple tunnel clients may connect simultaneously, each keyed by the normalized `Host` header of its WebSocket upgrade request (e.g. `a.example.com`). Each client must authenticate with a domain-scoped token `HMAC-SHA256(secret_token, normalized_domain)` (lowercase hex), verified in constant time; the raw `secret_token` is not accepted directly. Incoming HTTP connections are peeked for their `Host` header and routed exclusively to the matching domain's tunnel; non-HTTP traffic or requests for unconnected domains are dropped. Reconnecting a client for one domain only replaces that domain's tunnel and connections.
 - The tunnel transport is a binary WebSocket connection (see `spec/protocol.md`).
 
 ## Proxied Connection Flow

@@ -18,4 +18,7 @@ clap = { version = "4", features = ["derive"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 futures-util = "0.3"
+ring = "0.17"
+subtle = "2.6"
+data-encoding = "2"
 expose-common = { path = "../common" }

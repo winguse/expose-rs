@@ -74,6 +74,37 @@ pub async fn run_client_once_with_channel_config(
     }
 }
 
+/// Connect to `tcp_addr` over plain TCP and perform the WebSocket handshake
+/// using `server_url` (which determines the HTTP `Host` header and path).
+pub async fn run_client_once_over_tcp(
+    tcp_addr: std::net::SocketAddr,
+    server_url: String,
+    upstream: String,
+    channel_config: CapacityConfig,
+    heartbeat_config: HeartbeatConfig,
+) {
+    match TcpStream::connect(tcp_addr).await {
+        Ok(stream) => {
+            let maybe_tls = tokio_tungstenite::MaybeTlsStream::Plain(stream);
+            match tokio_tungstenite::client_async(&server_url, maybe_tls).await {
+                Ok((ws, _)) => {
+                    info!("Connected to server at {} (via {})", server_url, tcp_addr);
+                    run_client(ws, upstream, channel_config, heartbeat_config).await;
+                }
+                Err(e) => {
+                    error!(
+                        "WebSocket handshake failed for {} (via {}): {}",
+                        server_url, tcp_addr, e
+                    );
+                }
+            }
+        }
+        Err(e) => {
+            error!("Failed to connect TCP to {}: {}", tcp_addr, e);
+        }
+    }
+}
+
 // ── Internal loop ─────────────────────────────────────────────────────────────
 
 async fn run_client(

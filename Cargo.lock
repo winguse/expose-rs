@@ -231,8 +231,11 @@ name = "expose-server"
 version = "0.1.0"
 dependencies = [
  "clap",
+ "data-encoding",
  "expose-common",
  "futures-util",
+ "ring",
+ "subtle",
  "tokio",
  "tokio-tungstenite",
  "tracing",

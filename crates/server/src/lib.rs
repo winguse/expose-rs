@@ -6,41 +6,72 @@ pub use expose_common::{
     CapacityConfig, HeartbeatConfig, DEFAULT_HEARTBEAT_INTERVAL_SECS, DEFAULT_HEARTBEAT_MAX_MISSED,
     DEFAULT_MAX_PENDING_MESSAGES_PER_CONNECTION,
 };
+use data_encoding::HEXLOWER;
 use futures_util::{SinkExt, StreamExt};
+use ring::hmac;
 use std::{
     collections::HashMap,
     sync::{
-        atomic::{AtomicU32, Ordering},
+        atomic::{AtomicU32, AtomicU64, Ordering},
         Arc,
     },
+    time::Duration,
 };
+use subtle::ConstantTimeEq;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
     sync::{mpsc, watch, Mutex},
 };
-use tokio_tungstenite::{accept_async, tungstenite::Message};
+use tokio_tungstenite::{
+    accept_async, accept_hdr_async,
+    tungstenite::{
+        handshake::server::{ErrorResponse, Request, Response},
+        http::StatusCode,
+        Message,
+    },
+};
 use tracing::{error, info, warn};
+
+// ── Server configuration ─────────────────────────────────────────────────────
+
+/// Configuration for `expose-server`.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ServerConfig {
+    pub capacity: CapacityConfig,
+    pub heartbeat: HeartbeatConfig,
+    /// When true, multiple tunnel clients may connect simultaneously (keyed by
+    /// the WebSocket `Host` header), and incoming HTTP traffic is routed by its
+    /// `Host` header to the matching tunnel. Non-HTTP traffic is dropped.
+    pub multi_domain: bool,
+}
 
 // ── Tunnel state ─────────────────────────────────────────────────────────────
 
-/// Holds the active tunnel sender together with a monotone session counter.
+const DEFAULT_DOMAIN_KEY: &str = "";
+
+type ConnMap = Arc<Mutex<HashMap<u32, ConnEntry>>>;
+
+/// Holds an active tunnel's sender, connection map, and monotone session ID.
 ///
 /// The session counter is incremented each time a new tunnel WebSocket connects.
-/// Cleanup code checks that the session hasn't advanced before clearing the
-/// sender, preventing a race where stale cleanup from an old tunnel clobbers
-/// the newly-registered sender of a replacement tunnel.
-struct TunnelState {
+/// Cleanup code checks that the session hasn't advanced before removing the
+/// slot, preventing a race where stale cleanup from an old tunnel clobbers
+/// the newly-registered slot of a replacement tunnel.
+struct TunnelSlot {
     session: u64,
-    tx: Option<mpsc::UnboundedSender<Message>>,
+    tx: mpsc::UnboundedSender<Message>,
+    conn_map: ConnMap,
 }
 
 struct AppState {
-    tunnel: Mutex<TunnelState>,
-    conn_map: Mutex<HashMap<u32, ConnEntry>>,
+    tunnels: Mutex<HashMap<String, TunnelSlot>>,
+    next_session: AtomicU64,
     next_id: AtomicU32,
+    secret_token: String,
     config: CapacityConfig,
     heartbeat_config: HeartbeatConfig,
+    multi_domain: bool,
 }
 
 struct ConnEntry {
@@ -59,16 +90,15 @@ enum ProxyMsg {
 }
 
 impl AppState {
-    fn new(config: CapacityConfig, heartbeat_config: HeartbeatConfig) -> Self {
+    fn new(secret_token: String, server_config: ServerConfig) -> Self {
         AppState {
-            tunnel: Mutex::new(TunnelState {
-                session: 0,
-                tx: None,
-            }),
-            conn_map: Mutex::new(HashMap::new()),
+            tunnels: Mutex::new(HashMap::new()),
+            next_session: AtomicU64::new(0),
             next_id: AtomicU32::new(1),
-            config,
-            heartbeat_config,
+            secret_token,
+            config: server_config.capacity,
+            heartbeat_config: server_config.heartbeat,
+            multi_domain: server_config.multi_domain,
         }
     }
 
@@ -77,15 +107,27 @@ impl AppState {
     }
 }
 
+/// Derive the domain-scoped tunnel token for `domain` using `secret_token`
+/// as the HMAC-SHA256 key.
+///
+/// The domain is normalized (lowercased, port stripped) before hashing, and
+/// the resulting MAC is encoded as 64 lowercase hexadecimal characters.
+pub fn derive_domain_token(secret_token: &str, domain: &str) -> String {
+    let normalized = normalize_host(domain).unwrap_or_else(|| domain.trim().to_ascii_lowercase());
+    let key = hmac::Key::new(hmac::HMAC_SHA256, secret_token.as_bytes());
+    let tag = hmac::sign(&key, normalized.as_bytes());
+    HEXLOWER.encode(tag.as_ref())
+}
+
+/// Verify a client-provided token against the expected HMAC-SHA256 token for
+/// `domain` using constant-time equality.
+pub fn verify_domain_token(secret_token: &str, domain: &str, provided_token: &str) -> bool {
+    let expected = derive_domain_token(secret_token, domain);
+    expected.as_bytes().ct_eq(provided_token.as_bytes()).into()
+}
 /// Run the expose-rs server on an already-bound listener.
 pub async fn run_server(listener: TcpListener, secret_token: String) {
-    run_server_with_channel_config(
-        listener,
-        secret_token,
-        CapacityConfig::default(),
-        HeartbeatConfig::default(),
-    )
-    .await;
+    run_server_with_config(listener, secret_token, ServerConfig::default()).await;
 }
 
 pub async fn run_server_with_channel_config(
@@ -94,13 +136,34 @@ pub async fn run_server_with_channel_config(
     config: CapacityConfig,
     heartbeat_config: HeartbeatConfig,
 ) {
+    run_server_with_config(
+        listener,
+        secret_token,
+        ServerConfig {
+            capacity: config,
+            heartbeat: heartbeat_config,
+            multi_domain: false,
+        },
+    )
+    .await;
+}
+
+/// Run the expose-rs server with full `ServerConfig` options.
+pub async fn run_server_with_config(
+    listener: TcpListener,
+    secret_token: String,
+    server_config: ServerConfig,
+) {
     let addr = listener
         .local_addr()
         .unwrap_or_else(|_| "?".parse().unwrap());
-    let state = Arc::new(AppState::new(config, heartbeat_config));
     let tunnel_prefix = format!("GET /{} ", secret_token);
+    let state = Arc::new(AppState::new(secret_token, server_config));
 
-    info!("expose-server listening on {}", addr);
+    info!(
+        "expose-server listening on {} (multi_domain={})",
+        addr, server_config.multi_domain
+    );
 
     loop {
         match listener.accept().await {
@@ -118,60 +181,141 @@ pub async fn run_server_with_channel_config(
 }
 
 async fn handle_connection(stream: TcpStream, state: Arc<AppState>, tunnel_prefix: &str) {
-    let mut buf = [0u8; 512];
-    let n = match stream.peek(&mut buf).await {
-        Ok(n) => n,
-        Err(e) => {
-            error!("Peek error: {}", e);
-            return;
+    if !state.multi_domain {
+        let mut buf = [0u8; 512];
+        let n = match stream.peek(&mut buf).await {
+            Ok(n) => n,
+            Err(e) => {
+                error!("Peek error: {}", e);
+                return;
+            }
+        };
+
+        let is_tunnel = std::str::from_utf8(&buf[..n])
+            .map(|s| s.starts_with(tunnel_prefix))
+            .unwrap_or(false);
+
+        if is_tunnel {
+            handle_tunnel(stream, state).await;
+        } else {
+            handle_proxy_with_host(stream, state, None).await;
         }
+        return;
+    }
+
+    let Some(req) = peek_http_request(&stream).await else {
+        warn!("Could not extract HTTP request in multi-domain mode; dropping connection");
+        return;
     };
 
-    let is_tunnel = std::str::from_utf8(&buf[..n])
-        .map(|s| s.starts_with(tunnel_prefix))
-        .unwrap_or(false);
+    let is_tunnel = req.method == "GET"
+        && req.is_websocket_upgrade
+        && req
+            .path
+            .strip_prefix('/')
+            .is_some_and(|tok| verify_domain_token(&state.secret_token, &req.host, tok));
 
     if is_tunnel {
         handle_tunnel(stream, state).await;
     } else {
-        handle_proxy(stream, state).await;
+        handle_proxy_with_host(stream, state, Some(req.host)).await;
     }
 }
 
 async fn handle_tunnel(stream: TcpStream, state: Arc<AppState>) {
     info!("Tunnel client connecting via WebSocket handshake");
 
-    let ws = match accept_async(stream).await {
-        Ok(ws) => ws,
-        Err(e) => {
-            error!("WebSocket handshake failed: {}", e);
-            return;
-        }
-    };
+    let (ws, domain_key) = if state.multi_domain {
+        let mut extracted_host: Option<String> = None;
+        let secret_token = state.secret_token.clone();
+        let ws = match accept_hdr_async(stream, |req: &Request, resp: Response| {
+            let host_opt = req
+                .headers()
+                .get("host")
+                .and_then(|v| v.to_str().ok())
+                .and_then(normalize_host);
 
-    info!("Tunnel client connected");
+            let token_opt = req.uri().path().strip_prefix('/');
+
+            match (host_opt, token_opt) {
+                (Some(host), Some(token)) if verify_domain_token(&secret_token, &host, token) => {
+                    extracted_host = Some(host);
+                    Ok(resp)
+                }
+                (None, _) => {
+                    let mut err_resp = ErrorResponse::new(Some(
+                        "Missing or invalid Host header for multi-domain tunnel".to_string(),
+                    ));
+                    *err_resp.status_mut() = StatusCode::BAD_REQUEST;
+                    Err(err_resp)
+                }
+                _ => {
+                    let mut err_resp =
+                        ErrorResponse::new(Some("Invalid domain token".to_string()));
+                    *err_resp.status_mut() = StatusCode::UNAUTHORIZED;
+                    Err(err_resp)
+                }
+            }
+        })
+        .await
+        {
+            Ok(ws) => ws,
+            Err(e) => {
+                error!("WebSocket handshake failed: {}", e);
+                return;
+            }
+        };
+        let domain_key = match extracted_host {
+            Some(host) => host,
+            None => return,
+        };
+        info!("Tunnel client connected for domain '{}'", domain_key);
+        (ws, domain_key)
+    } else {
+        let ws = match accept_async(stream).await {
+            Ok(ws) => ws,
+            Err(e) => {
+                error!("WebSocket handshake failed: {}", e);
+                return;
+            }
+        };
+        info!("Tunnel client connected");
+        (ws, DEFAULT_DOMAIN_KEY.to_string())
+    };
 
     let (mut ws_tx, mut ws_rx) = ws.split();
     let (tunnel_tx, mut tunnel_rx) = mpsc::unbounded_channel::<Message>();
 
     // Register this tunnel and record our session ID.
-    // Incrementing the session counter atomically (under the lock) lets cleanup
-    // distinguish itself from a newer tunnel that may have registered in the meantime.
+    // Incrementing the session counter atomically lets cleanup distinguish
+    // itself from a newer tunnel that may have registered in the meantime.
     //
     // The counter is u64 and increments once per tunnel connection.  Overflow would
     // require ~1.8 × 10¹⁹ reconnections — practically impossible — but note that if
     // it ever did wrap around exactly to a previous value the stale-cleanup guard
     // would fail to protect that specific session.  The wrapping_add is intentional
     // to avoid a panic in debug builds.
-    let my_session = {
-        let mut guard = state.tunnel.lock().await;
-        guard.session = guard.session.wrapping_add(1);
-        let session = guard.session;
-        guard.tx = Some(tunnel_tx);
-        session
-        // guard is dropped here — conn_map is cleared without holding the tunnel lock
+    let my_session = state
+        .next_session
+        .fetch_add(1, Ordering::Relaxed)
+        .wrapping_add(1);
+    let conn_map: ConnMap = Arc::new(Mutex::new(HashMap::new()));
+    let old_conn_map = {
+        let mut guard = state.tunnels.lock().await;
+        let old = guard.insert(
+            domain_key.clone(),
+            TunnelSlot {
+                session: my_session,
+                tx: tunnel_tx.clone(),
+                conn_map: Arc::clone(&conn_map),
+            },
+        );
+        old.map(|slot| slot.conn_map)
+        // guard is dropped here — old conn_map is cleared without holding the tunnels lock
     };
-    state.conn_map.lock().await.clear();
+    if let Some(old_map) = old_conn_map {
+        old_map.lock().await.clear();
+    }
 
     let writer_task = tokio::spawn(async move {
         while let Some(msg) = tunnel_rx.recv().await {
@@ -189,34 +333,28 @@ async fn handle_tunnel(stream: TcpStream, state: Arc<AppState>) {
 
     let heartbeat_enabled = !heartbeat_config.interval.is_zero();
     if heartbeat_enabled {
-        // Retrieve the tunnel sender from state to send pings through the writer task.
-        let tunnel_tx_hb = {
-            let guard = state.tunnel.lock().await;
-            guard.tx.clone()
-        };
-        if let Some(tunnel_tx_hb) = tunnel_tx_hb {
-            let missed_pongs_hb = Arc::clone(&missed_pongs);
-            let hb_close_tx_hb = hb_close_tx.clone();
-            tokio::spawn(async move {
-                let mut ticker = tokio::time::interval(heartbeat_config.interval);
-                ticker.tick().await; // skip the immediate first tick
-                loop {
-                    ticker.tick().await;
-                    let missed = missed_pongs_hb.fetch_add(1, Ordering::Relaxed) + 1;
-                    if missed > heartbeat_config.max_missed {
-                        warn!(
-                            "Heartbeat timeout: {} consecutive missed pongs (max {}), closing tunnel",
-                            missed, heartbeat_config.max_missed
-                        );
-                        let _ = hb_close_tx_hb.send(true);
-                        break;
-                    }
-                    if tunnel_tx_hb.send(Message::Ping(vec![])).is_err() {
-                        break;
-                    }
+        let tunnel_tx_hb = tunnel_tx.clone();
+        let missed_pongs_hb = Arc::clone(&missed_pongs);
+        let hb_close_tx_hb = hb_close_tx.clone();
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(heartbeat_config.interval);
+            ticker.tick().await; // skip the immediate first tick
+            loop {
+                ticker.tick().await;
+                let missed = missed_pongs_hb.fetch_add(1, Ordering::Relaxed) + 1;
+                if missed > heartbeat_config.max_missed {
+                    warn!(
+                        "Heartbeat timeout: {} consecutive missed pongs (max {}), closing tunnel",
+                        missed, heartbeat_config.max_missed
+                    );
+                    let _ = hb_close_tx_hb.send(true);
+                    break;
                 }
-            });
-        }
+                if tunnel_tx_hb.send(Message::Ping(vec![])).is_err() {
+                    break;
+                }
+            }
+        });
     }
 
     let mut hb_close_rx = hb_close_rx;
@@ -231,7 +369,7 @@ async fn handle_tunnel(stream: TcpStream, state: Arc<AppState>) {
             msg_result = ws_rx.next() => {
                 match msg_result {
                     Some(Ok(Message::Binary(bytes))) => match Frame::decode(&bytes) {
-                        Ok(frame) => dispatch_from_tunnel(frame, &state).await,
+                        Ok(frame) => dispatch_from_tunnel(frame, &conn_map).await,
                         Err(e) => warn!("Bad tunnel frame: {}", e),
                     },
                     Some(Ok(Message::Pong(_))) => {
@@ -249,33 +387,40 @@ async fn handle_tunnel(stream: TcpStream, state: Arc<AppState>) {
         }
     }
 
-    info!("Tunnel client disconnected");
+    if state.multi_domain {
+        info!("Tunnel client disconnected for domain '{}'", domain_key);
+    } else {
+        info!("Tunnel client disconnected");
+    }
 
     // Only clear tunnel state if no newer tunnel has registered since us.
-    // Without this check a stale cleanup from an old tunnel would set
-    // tunnel_tx = None after a replacement tunnel has already written its sender
-    // into the slot, permanently breaking the new tunnel.
+    // Without this check a stale cleanup from an old tunnel would remove the
+    // slot after a replacement tunnel has already written its entry, permanently
+    // breaking the new tunnel.
     let was_active = {
-        let mut guard = state.tunnel.lock().await;
-        if guard.session == my_session {
-            guard.tx = None;
+        let mut guard = state.tunnels.lock().await;
+        if guard
+            .get(&domain_key)
+            .is_some_and(|slot| slot.session == my_session)
+        {
+            guard.remove(&domain_key);
             true
         } else {
             false
         }
     };
     if was_active {
-        state.conn_map.lock().await.clear();
+        conn_map.lock().await.clear();
     }
 
     writer_task.abort();
 }
 
-async fn dispatch_from_tunnel(frame: Frame, state: &AppState) {
+async fn dispatch_from_tunnel(frame: Frame, conn_map: &ConnMap) {
     match frame.frame_type {
         FRAME_DATA => {
             let tx = {
-                let mut map = state.conn_map.lock().await;
+                let mut map = conn_map.lock().await;
                 match map.get_mut(&frame.conn_id) {
                     Some(entry) if !entry.remote_closed => Some(entry.tx.clone()),
                     _ => None,
@@ -297,7 +442,7 @@ async fn dispatch_from_tunnel(frame: Frame, state: &AppState) {
                 }
             };
             let sem = {
-                let map = state.conn_map.lock().await;
+                let map = conn_map.lock().await;
                 map.get(&frame.conn_id)
                     .and_then(|e| e.inflight_to_tunnel.clone())
             };
@@ -305,7 +450,7 @@ async fn dispatch_from_tunnel(frame: Frame, state: &AppState) {
         }
         FRAME_CLOSE => {
             let tx = {
-                let mut map = state.conn_map.lock().await;
+                let mut map = conn_map.lock().await;
                 match map.get_mut(&frame.conn_id) {
                     Some(entry) if !entry.remote_closed => {
                         entry.remote_closed = true;
@@ -323,7 +468,7 @@ async fn dispatch_from_tunnel(frame: Frame, state: &AppState) {
             // * Signal our local reader to stop gracefully (via watch channel).
             // * Do NOT remove conn_id from conn_map here; cleanup happens after
             //   both tasks finish in handle_proxy.
-            let map = state.conn_map.lock().await;
+            let map = conn_map.lock().await;
             if let Some(entry) = map.get(&frame.conn_id) {
                 let _ = entry.peer_write_error.send(true);
             }
@@ -334,13 +479,39 @@ async fn dispatch_from_tunnel(frame: Frame, state: &AppState) {
     }
 }
 
-async fn handle_proxy(stream: TcpStream, state: Arc<AppState>) {
-    let tunnel_tx = {
-        let guard = state.tunnel.lock().await;
-        match guard.tx.as_ref() {
-            Some(tx) => tx.clone(),
+async fn handle_proxy_with_host(
+    stream: TcpStream,
+    state: Arc<AppState>,
+    prefetched_host: Option<String>,
+) {
+    let domain_key = if state.multi_domain {
+        match prefetched_host {
+            Some(host) => host,
+            None => match peek_http_request(&stream).await {
+                Some(req) => req.host,
+                None => {
+                    warn!("Could not extract HTTP Host header in multi-domain mode; dropping connection");
+                    return;
+                }
+            },
+        }
+    } else {
+        DEFAULT_DOMAIN_KEY.to_string()
+    };
+
+    let (tunnel_tx, conn_map) = {
+        let guard = state.tunnels.lock().await;
+        match guard.get(&domain_key) {
+            Some(slot) => (slot.tx.clone(), Arc::clone(&slot.conn_map)),
             None => {
-                warn!("No tunnel client connected; dropping incoming connection");
+                if state.multi_domain {
+                    warn!(
+                        "No tunnel client connected for domain '{}'; dropping incoming connection",
+                        domain_key
+                    );
+                } else {
+                    warn!("No tunnel client connected; dropping incoming connection");
+                }
                 return;
             }
         }
@@ -351,7 +522,7 @@ async fn handle_proxy(stream: TcpStream, state: Arc<AppState>) {
     let (data_tx, data_rx) = mpsc::unbounded_channel::<ProxyMsg>();
     let (peer_write_error_tx, peer_write_error_rx) = watch::channel(false);
 
-    state.conn_map.lock().await.insert(
+    conn_map.lock().await.insert(
         conn_id,
         ConnEntry {
             tx: data_tx,
@@ -365,7 +536,7 @@ async fn handle_proxy(stream: TcpStream, state: Arc<AppState>) {
         .send(Message::Binary(Frame::open(conn_id).encode()))
         .is_err()
     {
-        state.conn_map.lock().await.remove(&conn_id);
+        conn_map.lock().await.remove(&conn_id);
         return;
     }
 
@@ -471,6 +642,235 @@ async fn handle_proxy(stream: TcpStream, state: Arc<AppState>) {
 
     let _ = tokio::join!(reader, writer);
 
-    state.conn_map.lock().await.remove(&conn_id);
+    conn_map.lock().await.remove(&conn_id);
     info!("Proxied connection {} closed", conn_id);
+}
+
+// ── HTTP Host extraction helpers ─────────────────────────────────────────────
+
+/// Normalize a `Host` header value by stripping any `:port` suffix and
+/// lowercasing. Supports bracketed IPv6 literals like `[::1]:8080`.
+fn normalize_host(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    let host = if trimmed.starts_with('[') {
+        let end = trimmed.find(']')?;
+        &trimmed[..=end]
+    } else {
+        trimmed.split(':').next()?
+    };
+
+    if host.is_empty() {
+        return None;
+    }
+
+    Some(host.to_ascii_lowercase())
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct HttpPeekInfo {
+    method: String,
+    path: String,
+    host: String,
+    is_websocket_upgrade: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum HttpPeekStatus {
+    Ready(HttpPeekInfo),
+    InvalidOrMissingHost,
+    Incomplete,
+}
+
+/// Inspect a peeked prefix of an incoming TCP stream to extract the HTTP
+/// method, request path, `Host` header, and whether it is a WebSocket upgrade.
+/// Returns `InvalidOrMissingHost` immediately if the stream does not look like
+/// an HTTP/1.x request or if headers complete without a `Host` header.
+fn parse_http_request(buf: &[u8]) -> HttpPeekStatus {
+    if buf.is_empty() {
+        return HttpPeekStatus::Incomplete;
+    }
+
+    let text = match std::str::from_utf8(buf) {
+        Ok(s) => s,
+        Err(e) => {
+            if e.error_len().is_some() {
+                return HttpPeekStatus::InvalidOrMissingHost;
+            }
+            match std::str::from_utf8(&buf[..e.valid_up_to()]) {
+                Ok(s) => s,
+                Err(_) => return HttpPeekStatus::InvalidOrMissingHost,
+            }
+        }
+    };
+
+    let Some((first_line_raw, rest)) = text.split_once('\n') else {
+        if text.bytes().any(|b| b < 0x20 && b != b'\r') {
+            return HttpPeekStatus::InvalidOrMissingHost;
+        }
+        return HttpPeekStatus::Incomplete;
+    };
+
+    let first_line = first_line_raw.strip_suffix('\r').unwrap_or(first_line_raw);
+    let mut parts = first_line.split(' ');
+    let method = parts.next().unwrap_or("");
+    let target = parts.next().unwrap_or("");
+    let version = parts.next().unwrap_or("");
+    let extra = parts.next();
+
+    let valid_method = !method.is_empty()
+        && method
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+    let valid_http_version = version.starts_with("HTTP/1.");
+    if !valid_method || target.is_empty() || !valid_http_version || extra.is_some() {
+        return HttpPeekStatus::InvalidOrMissingHost;
+    }
+
+    let mut host: Option<String> = None;
+    let mut is_websocket_upgrade = false;
+    let mut remaining = rest;
+    while let Some((line_raw, next_rest)) = remaining.split_once('\n') {
+        let line = line_raw.strip_suffix('\r').unwrap_or(line_raw);
+        if line.is_empty() {
+            return match host {
+                Some(h) => HttpPeekStatus::Ready(HttpPeekInfo {
+                    method: method.to_string(),
+                    path: target.to_string(),
+                    host: h,
+                    is_websocket_upgrade,
+                }),
+                None => HttpPeekStatus::InvalidOrMissingHost,
+            };
+        }
+        if let Some((name, value)) = line.split_once(':') {
+            let name = name.trim();
+            if name.eq_ignore_ascii_case("host") {
+                host = normalize_host(value);
+                if host.is_none() {
+                    return HttpPeekStatus::InvalidOrMissingHost;
+                }
+            } else if name.eq_ignore_ascii_case("upgrade")
+                && value.trim().eq_ignore_ascii_case("websocket")
+            {
+                is_websocket_upgrade = true;
+            }
+        }
+        remaining = next_rest;
+    }
+
+    HttpPeekStatus::Incomplete
+}
+
+async fn peek_http_request(stream: &TcpStream) -> Option<HttpPeekInfo> {
+    let mut buf = [0u8; 8192];
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    let mut prev_len = 0;
+
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return None;
+        }
+
+        let n = match tokio::time::timeout(remaining, stream.peek(&mut buf)).await {
+            Ok(Ok(n)) if n > 0 => n,
+            _ => return None,
+        };
+
+        match parse_http_request(&buf[..n]) {
+            HttpPeekStatus::Ready(info) => return Some(info),
+            HttpPeekStatus::InvalidOrMissingHost => return None,
+            HttpPeekStatus::Incomplete => {
+                if n == buf.len() {
+                    return None;
+                }
+                if n == prev_len {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                prev_len = n;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_host_strips_port_and_lowercases() {
+        assert_eq!(
+            normalize_host("a.example.com"),
+            Some("a.example.com".to_string())
+        );
+        assert_eq!(
+            normalize_host("A.Example.COM:8080"),
+            Some("a.example.com".to_string())
+        );
+        assert_eq!(normalize_host(" [::1]:8080 "), Some("[::1]".to_string()));
+        assert_eq!(normalize_host(""), None);
+        assert_eq!(normalize_host(":8080"), None);
+    }
+
+    #[test]
+    fn parse_http_request_extracts_host_and_upgrade() {
+        let req = b"GET /abc123 HTTP/1.1\r\nHost: a.example.com:8080\r\nUpgrade: websocket\r\n\r\n";
+        assert_eq!(
+            parse_http_request(req),
+            HttpPeekStatus::Ready(HttpPeekInfo {
+                method: "GET".to_string(),
+                path: "/abc123".to_string(),
+                host: "a.example.com".to_string(),
+                is_websocket_upgrade: true,
+            })
+        );
+    }
+
+    #[test]
+    fn parse_http_request_rejects_non_http_and_missing_host() {
+        assert_eq!(
+            parse_http_request(b"SSH-2.0-OpenSSH_8.9\r\n"),
+            HttpPeekStatus::InvalidOrMissingHost
+        );
+        assert_eq!(
+            parse_http_request(b"\x16\x03\x01\x00\x05"),
+            HttpPeekStatus::InvalidOrMissingHost
+        );
+        assert_eq!(
+            parse_http_request(b"GET / HTTP/1.1\r\nUser-Agent: test\r\n\r\n"),
+            HttpPeekStatus::InvalidOrMissingHost
+        );
+    }
+
+    #[test]
+    fn parse_http_request_handles_incomplete_headers() {
+        assert_eq!(
+            parse_http_request(b"GET / HTTP/1.1\r\nUser-Agent: test\r\n"),
+            HttpPeekStatus::Incomplete
+        );
+        assert_eq!(
+            parse_http_request(b"GET / HTTP/1.1\r\nHost: a.example"),
+            HttpPeekStatus::Incomplete
+        );
+    }
+
+    #[test]
+    fn domain_token_derivation_and_verification() {
+        let tok_a = derive_domain_token("master-secret", "a.example.com");
+        let tok_a_upper_port = derive_domain_token("master-secret", "A.Example.COM:8080");
+        let tok_b = derive_domain_token("master-secret", "b.example.com");
+
+        assert_eq!(tok_a.len(), 64);
+        assert_eq!(tok_a, tok_a_upper_port);
+        assert_ne!(tok_a, tok_b);
+
+        assert!(verify_domain_token("master-secret", "a.example.com", &tok_a));
+        assert!(!verify_domain_token("master-secret", "b.example.com", &tok_a));
+        assert!(!verify_domain_token("wrong-secret", "a.example.com", &tok_a));
+        assert!(!verify_domain_token("master-secret", "a.example.com", "short"));
+    }
 }

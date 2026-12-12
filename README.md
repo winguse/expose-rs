@@ -40,7 +40,9 @@ expose-client --server wss://yourserver/mysecret --upstream localhost:3000
 |------------------|-------------|-------------------------------|
 | `--host`         | `0.0.0.0`   | Address to listen on          |
 | `--port`         | `8080`      | Port to listen on             |
-| `--secret-token` | (required)  | Secret path segment for tunnel |
+| `--secret-token` | (required)  | Secret path segment (or HMAC key in `--multi-domain` mode) |
+| `--multi-domain` | `false`     | Route HTTP traffic by `Host` header to matching WebSocket tunnel domains |
+| `--generate-token <DOMAIN>` | — | Print the HMAC-SHA256 token for `<DOMAIN>` and exit |
 
 ### expose-client
 
