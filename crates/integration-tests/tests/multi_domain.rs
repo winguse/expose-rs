@@ -376,3 +376,70 @@ async fn test_multi_domain_explicit_expose_domain_in_path() {
     server_task.abort();
     client.abort();
 }
+
+#[tokio::test]
+async fn test_multi_domain_forces_connection_close_for_http_keep_alive() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+                let saw_close = req.contains("connection: close");
+                let body = if saw_close { "saw-close" } else { "no-close" };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            });
+        }
+    });
+
+    let secret = "keepalive-secret".to_string();
+    let server_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let server_addr = server_listener.local_addr().unwrap();
+
+    let server_task = tokio::spawn(expose_server::run_server_with_config(
+        server_listener,
+        secret.clone(),
+        expose_server::ServerConfig {
+            multi_domain: true,
+            ..Default::default()
+        },
+    ));
+    tokio::time::sleep(Duration::from_millis(20)).await;
+
+    let tok = expose_server::derive_domain_token(&secret, "a.example.com");
+    let client = tokio::spawn(expose_client::run_client_once_over_tcp(
+        server_addr,
+        format!("ws://a.example.com:{}/{}", server_addr.port(), tok),
+        upstream_addr.to_string(),
+        expose_client::CapacityConfig::default(),
+        expose_client::HeartbeatConfig::default(),
+    ));
+
+    wait_for_http_host(server_addr, "a.example.com", "saw-close").await;
+
+    // Send a request explicitly asking for Connection: keep-alive.
+    let mut stream = TcpStream::connect(server_addr).await.unwrap();
+    stream
+        .write_all(b"GET / HTTP/1.1\r\nHost: a.example.com\r\nConnection: keep-alive\r\n\r\n")
+        .await
+        .unwrap();
+    let mut resp = Vec::new();
+    timeout(Duration::from_secs(3), stream.read_to_end(&mut resp))
+        .await
+        .expect("read timed out")
+        .expect("read failed");
+    let resp_str = String::from_utf8_lossy(&resp).to_ascii_lowercase();
+    assert!(resp_str.contains("connection: close"), "got: {resp_str}");
+    assert!(resp_str.ends_with("saw-close"), "got: {resp_str}");
+
+    server_task.abort();
+    client.abort();
+}

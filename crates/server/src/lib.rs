@@ -220,7 +220,7 @@ async fn handle_connection(stream: TcpStream, state: Arc<AppState>, tunnel_prefi
     if is_tunnel {
         handle_tunnel(stream, state).await;
     } else {
-        handle_proxy_with_host(stream, state, Some(req.host)).await;
+        handle_proxy_with_host(stream, state, Some(req)).await;
     }
 }
 
@@ -481,23 +481,29 @@ async fn dispatch_from_tunnel(frame: Frame, conn_map: &ConnMap) {
 }
 
 async fn handle_proxy_with_host(
-    stream: TcpStream,
+    mut stream: TcpStream,
     state: Arc<AppState>,
-    prefetched_host: Option<String>,
+    prefetched_req: Option<HttpPeekInfo>,
 ) {
-    let domain_key = if state.multi_domain {
-        match prefetched_host {
-            Some(host) => host,
+    let (domain_key, rewrite_close_req) = if state.multi_domain {
+        let req = match prefetched_req {
+            Some(r) => r,
             None => match peek_http_request(&stream).await {
-                Some(req) => req.host,
+                Some(r) => r,
                 None => {
                     warn!("Could not extract HTTP Host header in multi-domain mode; dropping connection");
                     return;
                 }
             },
-        }
+        };
+        let rewrite_info = if !req.is_websocket_upgrade {
+            Some(req.header_len)
+        } else {
+            None
+        };
+        (req.host, rewrite_info)
     } else {
-        DEFAULT_DOMAIN_KEY.to_string()
+        (DEFAULT_DOMAIN_KEY.to_string(), None)
     };
 
     let (tunnel_tx, conn_map) = {
@@ -543,6 +549,21 @@ async fn handle_proxy_with_host(
 
     info!("Proxying connection {} to tunnel", conn_id);
 
+    // In multi-domain mode (for non-WebSocket HTTP requests), consume and rewrite
+    // the request headers to inject `Connection: close` so reverse proxies (like
+    // Caddy/Nginx) do not reuse the same backend TCP connection across domains.
+    let initial_data = if let Some(header_len) = rewrite_close_req {
+        let mut header_buf = vec![0u8; header_len];
+        if stream.read_exact(&mut header_buf).await.is_err() {
+            conn_map.lock().await.remove(&conn_id);
+            return;
+        }
+        Some(rewrite_http_connection_close(&header_buf))
+    } else {
+        None
+    };
+    let force_response_close = rewrite_close_req.is_some();
+
     let (mut tcp_rx, mut tcp_tx) = stream.into_split();
     let tunnel_tx_clone = tunnel_tx.clone();
 
@@ -550,6 +571,7 @@ async fn handle_proxy_with_host(
         let mut peer_write_error_rx = peer_write_error_rx;
         let mut buf = vec![0u8; 16 * 1024];
         let mut stopped_by_peer_error = false;
+        let mut pending_initial = initial_data;
         'reader: loop {
             // Wait for a flow-control permit, but also watch for a peer write
             // error signal so we don't block here indefinitely when the peer
@@ -561,6 +583,18 @@ async fn handle_proxy_with_host(
                     break 'reader;
                 }
                 p = acquire_permit(&inflight_to_tunnel) => { permit = p; }
+            }
+
+            if let Some(init_bytes) = pending_initial.take() {
+                let frame = Message::Binary(Frame::data(conn_id, init_bytes).encode());
+                if tunnel_tx_clone.send(frame).is_err() {
+                    drop(permit);
+                    break 'reader;
+                }
+                if let Some(p) = permit {
+                    p.forget();
+                }
+                continue;
             }
 
             // Read from the visitor TCP, but also watch for the peer write error
@@ -609,10 +643,38 @@ async fn handle_proxy_with_host(
     let writer = tokio::spawn(async move {
         let mut rx = data_rx;
         let mut ack_batch: u32 = 0;
+        let mut resp_buf: Vec<u8> = Vec::new();
+        let mut header_done = !force_response_close;
         while let Some(msg) = rx.recv().await {
             match msg {
                 ProxyMsg::Data(payload) => {
-                    if let Err(e) = tcp_tx.write_all(&payload).await {
+                    let write_res = if !header_done {
+                        resp_buf.extend_from_slice(&payload);
+                        if let Some(end) = find_header_end(&resp_buf) {
+                            header_done = true;
+                            let rewritten = rewrite_http_connection_close(&resp_buf[..end]);
+                            let rest = &resp_buf[end..];
+                            let r1 = tcp_tx.write_all(&rewritten).await;
+                            let r2 = if r1.is_ok() && !rest.is_empty() {
+                                tcp_tx.write_all(rest).await
+                            } else {
+                                Ok(())
+                            };
+                            resp_buf = Vec::new();
+                            r1.and(r2)
+                        } else if resp_buf.len() >= 16 * 1024 {
+                            header_done = true;
+                            let r = tcp_tx.write_all(&resp_buf).await;
+                            resp_buf = Vec::new();
+                            r
+                        } else {
+                            Ok(())
+                        }
+                    } else {
+                        tcp_tx.write_all(&payload).await
+                    };
+
+                    if let Err(e) = write_res {
                         error!(
                             "TCP write error for conn {}: {}; notifying client",
                             conn_id, e
@@ -632,7 +694,13 @@ async fn handle_proxy_with_host(
                         ack_batch = 0;
                     }
                 }
-                ProxyMsg::Close => break,
+                ProxyMsg::Close => {
+                    if !resp_buf.is_empty() {
+                        let _ = tcp_tx.write_all(&resp_buf).await;
+                        resp_buf.clear();
+                    }
+                    break;
+                }
             }
         }
         if ack_batch > 0 {
@@ -702,6 +770,7 @@ struct HttpPeekInfo {
     path: String,
     host: String,
     is_websocket_upgrade: bool,
+    header_len: usize,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -762,12 +831,14 @@ fn parse_http_request(buf: &[u8]) -> HttpPeekStatus {
     while let Some((line_raw, next_rest)) = remaining.split_once('\n') {
         let line = line_raw.strip_suffix('\r').unwrap_or(line_raw);
         if line.is_empty() {
+            let header_len = text.len() - next_rest.len();
             return match host {
                 Some(h) => HttpPeekStatus::Ready(HttpPeekInfo {
                     method: method.to_string(),
                     path: target.to_string(),
                     host: h,
                     is_websocket_upgrade,
+                    header_len,
                 }),
                 None => HttpPeekStatus::InvalidOrMissingHost,
             };
@@ -789,6 +860,50 @@ fn parse_http_request(buf: &[u8]) -> HttpPeekStatus {
     }
 
     HttpPeekStatus::Incomplete
+}
+
+/// Find the byte offset immediately after the end of HTTP headers (`\r\n\r\n` or `\n\n`).
+fn find_header_end(buf: &[u8]) -> Option<usize> {
+    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+        return Some(pos + 4);
+    }
+    if let Some(pos) = buf.windows(2).position(|w| w == b"\n\n") {
+        return Some(pos + 2);
+    }
+    None
+}
+
+/// Rewrite an HTTP/1.x request or response header block so that any existing
+/// `Connection` header is replaced with `Connection: close`.
+/// Leaves `101 Switching Protocols` responses untouched.
+fn rewrite_http_connection_close(raw_headers: &[u8]) -> Vec<u8> {
+    let Ok(text) = std::str::from_utf8(raw_headers) else {
+        return raw_headers.to_vec();
+    };
+    let mut lines = text.split_inclusive('\n');
+    let Some(first_line) = lines.next() else {
+        return raw_headers.to_vec();
+    };
+    if first_line.starts_with("HTTP/1.") && first_line.contains(" 101 ") {
+        return raw_headers.to_vec();
+    }
+
+    let mut out = Vec::with_capacity(raw_headers.len() + 20);
+    out.extend_from_slice(first_line.as_bytes());
+    for line in lines {
+        let trimmed = line.trim_end_matches(['\r', '\n']);
+        if trimmed.is_empty() {
+            break;
+        }
+        if let Some((name, _)) = trimmed.split_once(':') {
+            if name.trim().eq_ignore_ascii_case("connection") {
+                continue;
+            }
+        }
+        out.extend_from_slice(line.as_bytes());
+    }
+    out.extend_from_slice(b"Connection: close\r\n\r\n");
+    out
 }
 
 async fn peek_http_request(stream: &TcpStream) -> Option<HttpPeekInfo> {
@@ -852,7 +967,25 @@ mod tests {
                 path: "/abc123".to_string(),
                 host: "a.example.com".to_string(),
                 is_websocket_upgrade: true,
+                header_len: req.len(),
             })
+        );
+    }
+
+    #[test]
+    fn rewrite_connection_close_replaces_keep_alive() {
+        let req = b"GET / HTTP/1.1\r\nHost: a.example.com\r\nConnection: keep-alive\r\n\r\n";
+        let rewritten = rewrite_http_connection_close(req);
+        assert_eq!(
+            String::from_utf8_lossy(&rewritten),
+            "GET / HTTP/1.1\r\nHost: a.example.com\r\nConnection: close\r\n\r\n"
+        );
+
+        let resp = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n";
+        let rewritten_resp = rewrite_http_connection_close(resp);
+        assert_eq!(
+            String::from_utf8_lossy(&rewritten_resp),
+            "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n"
         );
     }
 
