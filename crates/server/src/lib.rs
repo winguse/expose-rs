@@ -780,36 +780,47 @@ enum HttpPeekStatus {
     Incomplete,
 }
 
+fn trim_ascii_ws(bytes: &[u8]) -> &[u8] {
+    let start = bytes
+        .iter()
+        .position(|b| !b.is_ascii_whitespace())
+        .unwrap_or(bytes.len());
+    let end = bytes
+        .iter()
+        .rposition(|b| !b.is_ascii_whitespace())
+        .map(|i| i + 1)
+        .unwrap_or(start);
+    &bytes[start..end]
+}
+
 /// Inspect a peeked prefix of an incoming TCP stream to extract the HTTP
 /// method, request path, `Host` header, and whether it is a WebSocket upgrade.
-/// Returns `InvalidOrMissingHost` immediately if the stream does not look like
-/// an HTTP/1.x request or if headers complete without a `Host` header.
+///
+/// Parses strictly at the byte level (`&[u8]`) and stops at the header
+/// terminator (`\r\n\r\n` or `\n\n`), never inspecting or UTF-8-decoding
+/// body bytes. Returns `InvalidOrMissingHost` immediately if the stream does
+/// not look like an HTTP/1.x request or if headers complete without a `Host`
+/// header.
 fn parse_http_request(buf: &[u8]) -> HttpPeekStatus {
     if buf.is_empty() {
         return HttpPeekStatus::Incomplete;
     }
 
-    let text = match std::str::from_utf8(buf) {
-        Ok(s) => s,
-        Err(e) => {
-            if e.error_len().is_some() {
-                return HttpPeekStatus::InvalidOrMissingHost;
-            }
-            match std::str::from_utf8(&buf[..e.valid_up_to()]) {
-                Ok(s) => s,
-                Err(_) => return HttpPeekStatus::InvalidOrMissingHost,
-            }
-        }
-    };
-
-    let Some((first_line_raw, rest)) = text.split_once('\n') else {
-        if text.bytes().any(|b| b < 0x20 && b != b'\r') {
+    let Some(first_nl) = buf.iter().position(|&b| b == b'\n') else {
+        // Still reading the first line; reject non-printable/non-ASCII bytes (except \r).
+        if buf.iter().any(|&b| (b < 0x20 && b != b'\r') || b >= 0x80) {
             return HttpPeekStatus::InvalidOrMissingHost;
         }
         return HttpPeekStatus::Incomplete;
     };
 
-    let first_line = first_line_raw.strip_suffix('\r').unwrap_or(first_line_raw);
+    let first_line_bytes = buf[..first_nl]
+        .strip_suffix(b"\r")
+        .unwrap_or(&buf[..first_nl]);
+    let Ok(first_line) = std::str::from_utf8(first_line_bytes) else {
+        return HttpPeekStatus::InvalidOrMissingHost;
+    };
+
     let mut parts = first_line.split(' ');
     let method = parts.next().unwrap_or("");
     let target = parts.next().unwrap_or("");
@@ -827,36 +838,45 @@ fn parse_http_request(buf: &[u8]) -> HttpPeekStatus {
 
     let mut host: Option<String> = None;
     let mut is_websocket_upgrade = false;
-    let mut remaining = rest;
-    while let Some((line_raw, next_rest)) = remaining.split_once('\n') {
-        let line = line_raw.strip_suffix('\r').unwrap_or(line_raw);
+    let mut offset = first_nl + 1;
+
+    while let Some(rel_nl) = buf[offset..].iter().position(|&b| b == b'\n') {
+        let line_end = offset + rel_nl;
+        let line = buf[offset..line_end]
+            .strip_suffix(b"\r")
+            .unwrap_or(&buf[offset..line_end]);
+        offset = line_end + 1;
+
         if line.is_empty() {
-            let header_len = text.len() - next_rest.len();
             return match host {
                 Some(h) => HttpPeekStatus::Ready(HttpPeekInfo {
                     method: method.to_string(),
                     path: target.to_string(),
                     host: h,
                     is_websocket_upgrade,
-                    header_len,
+                    header_len: offset,
                 }),
                 None => HttpPeekStatus::InvalidOrMissingHost,
             };
         }
-        if let Some((name, value)) = line.split_once(':') {
-            let name = name.trim();
-            if name.eq_ignore_ascii_case("host") {
-                host = normalize_host(value);
+
+        if let Some(colon) = line.iter().position(|&b| b == b':') {
+            let name = trim_ascii_ws(&line[..colon]);
+            let value = trim_ascii_ws(&line[colon + 1..]);
+            if name.eq_ignore_ascii_case(b"host") {
+                let Ok(host_str) = std::str::from_utf8(value) else {
+                    return HttpPeekStatus::InvalidOrMissingHost;
+                };
+                host = normalize_host(host_str);
                 if host.is_none() {
                     return HttpPeekStatus::InvalidOrMissingHost;
                 }
-            } else if name.eq_ignore_ascii_case("upgrade")
-                && value.trim().eq_ignore_ascii_case("websocket")
+            } else if name.eq_ignore_ascii_case(b"upgrade")
+                && value.eq_ignore_ascii_case(b"websocket")
             {
                 is_websocket_upgrade = true;
             }
         }
-        remaining = next_rest;
     }
 
     HttpPeekStatus::Incomplete
@@ -864,50 +884,57 @@ fn parse_http_request(buf: &[u8]) -> HttpPeekStatus {
 
 /// Find the byte offset immediately after the end of HTTP headers (`\r\n\r\n` or `\n\n`).
 fn find_header_end(buf: &[u8]) -> Option<usize> {
-    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-        return Some(pos + 4);
+    let crlfcrlf = buf.windows(4).position(|w| w == b"\r\n\r\n").map(|p| p + 4);
+    let lflf = buf.windows(2).position(|w| w == b"\n\n").map(|p| p + 2);
+    match (crlfcrlf, lflf) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
     }
-    if let Some(pos) = buf.windows(2).position(|w| w == b"\n\n") {
-        return Some(pos + 2);
-    }
-    None
 }
 
 /// Rewrite an HTTP/1.x request or response header block so that any existing
 /// `Connection` header is replaced with `Connection: close`.
 /// Leaves `101 Switching Protocols` responses untouched.
 fn rewrite_http_connection_close(raw_headers: &[u8]) -> Vec<u8> {
-    let Ok(text) = std::str::from_utf8(raw_headers) else {
+    let Some(first_nl) = raw_headers.iter().position(|&b| b == b'\n') else {
         return raw_headers.to_vec();
     };
-    let mut lines = text.split_inclusive('\n');
-    let Some(first_line) = lines.next() else {
-        return raw_headers.to_vec();
-    };
-    if first_line.starts_with("HTTP/1.") && first_line.contains(" 101 ") {
+    let first_line = &raw_headers[..=first_nl];
+    if first_line.starts_with(b"HTTP/1.") && first_line.windows(5).any(|w| w == b" 101 ") {
         return raw_headers.to_vec();
     }
 
     let mut out = Vec::with_capacity(raw_headers.len() + 20);
-    out.extend_from_slice(first_line.as_bytes());
-    for line in lines {
-        let trimmed = line.trim_end_matches(['\r', '\n']);
+    out.extend_from_slice(first_line);
+
+    let mut offset = first_nl + 1;
+    while let Some(rel_nl) = raw_headers[offset..].iter().position(|&b| b == b'\n') {
+        let line_end = offset + rel_nl;
+        let line_with_nl = &raw_headers[offset..=line_end];
+        let trimmed = raw_headers[offset..line_end]
+            .strip_suffix(b"\r")
+            .unwrap_or(&raw_headers[offset..line_end]);
+        offset = line_end + 1;
+
         if trimmed.is_empty() {
             break;
         }
-        if let Some((name, _)) = trimmed.split_once(':') {
-            if name.trim().eq_ignore_ascii_case("connection") {
+        if let Some(colon) = trimmed.iter().position(|&b| b == b':') {
+            if trim_ascii_ws(&trimmed[..colon]).eq_ignore_ascii_case(b"connection") {
                 continue;
             }
         }
-        out.extend_from_slice(line.as_bytes());
+        out.extend_from_slice(line_with_nl);
     }
+
     out.extend_from_slice(b"Connection: close\r\n\r\n");
     out
 }
 
 async fn peek_http_request(stream: &TcpStream) -> Option<HttpPeekInfo> {
-    let mut buf = [0u8; 8192];
+    let mut buf = [0u8; 16384];
     let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
     let mut prev_len = 0;
 
@@ -1070,6 +1097,39 @@ mod tests {
         assert_eq!(
             parse_tunnel_target("/tok123/a.example.com/extra", "connect.example.com"),
             None
+        );
+    }
+
+    #[test]
+    fn parse_http_request_allows_non_utf8_binary_body_and_unrelated_headers() {
+        let headers = b"POST /health HTTP/1.1\r\nX-Weird: \xff\xfe\r\nhost:   Foo.Bar:8080  \r\nContent-Length: 4\r\n\r\n";
+        let mut payload = headers.to_vec();
+        payload.extend_from_slice(b"\xff\xfe\x80\x81");
+
+        assert_eq!(
+            parse_http_request(&payload),
+            HttpPeekStatus::Ready(HttpPeekInfo {
+                method: "POST".to_string(),
+                path: "/health".to_string(),
+                host: "foo.bar".to_string(),
+                is_websocket_upgrade: false,
+                header_len: headers.len(),
+            })
+        );
+    }
+
+    #[test]
+    fn parse_http_request_case_insensitive_host() {
+        let req = b"GET / HTTP/1.1\r\nHOST: MyHost.Example.Com:9090\r\n\r\n";
+        assert_eq!(
+            parse_http_request(req),
+            HttpPeekStatus::Ready(HttpPeekInfo {
+                method: "GET".to_string(),
+                path: "/".to_string(),
+                host: "myhost.example.com".to_string(),
+                is_websocket_upgrade: false,
+                header_len: req.len(),
+            })
         );
     }
 }

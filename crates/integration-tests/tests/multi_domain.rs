@@ -443,3 +443,152 @@ async fn test_multi_domain_forces_connection_close_for_http_keep_alive() {
     server_task.abort();
     client.abort();
 }
+
+/// Binary non-UTF-8 body in the same TCP packet as the HTTP headers (and
+/// simulated WAV/multipart upload) must be routed by Host and forwarded losslessly.
+#[tokio::test]
+async fn test_multi_domain_binary_body_in_single_packet() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut req_buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let mut header_end = None;
+                let mut content_len = 0usize;
+
+                loop {
+                    let n = stream.read(&mut tmp).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    req_buf.extend_from_slice(&tmp[..n]);
+                    if header_end.is_none() {
+                        if let Some(pos) = req_buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let end = pos + 4;
+                            header_end = Some(end);
+                            let hdr_str =
+                                String::from_utf8_lossy(&req_buf[..end]).to_ascii_lowercase();
+                            for line in hdr_str.lines() {
+                                if let Some(v) = line.strip_prefix("content-length:") {
+                                    content_len = v.trim().parse().unwrap_or(0);
+                                }
+                            }
+                        }
+                    }
+                    if let Some(end) = header_end {
+                        if req_buf.len() >= end + content_len {
+                            break;
+                        }
+                    }
+                }
+
+                let body = header_end
+                    .map(|end| req_buf[end..req_buf.len().min(end + content_len)].to_vec())
+                    .unwrap_or_default();
+                let resp_hdr = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(resp_hdr.as_bytes()).await;
+                let _ = stream.write_all(&body).await;
+                let _ = stream.shutdown().await;
+            });
+        }
+    });
+
+    let secret = "binary-body-secret".to_string();
+    let server_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let server_addr = server_listener.local_addr().unwrap();
+
+    let server_task = tokio::spawn(expose_server::run_server_with_config(
+        server_listener,
+        secret.clone(),
+        expose_server::ServerConfig {
+            multi_domain: true,
+            ..Default::default()
+        },
+    ));
+    tokio::time::sleep(Duration::from_millis(20)).await;
+
+    let tok = expose_server::derive_domain_token(&secret, "test.example.com");
+    let client = tokio::spawn(expose_client::run_client_once_over_tcp(
+        server_addr,
+        format!("ws://test.example.com:{}/{}", server_addr.port(), tok),
+        upstream_addr.to_string(),
+        expose_client::CapacityConfig::default(),
+        expose_client::HeartbeatConfig::default(),
+    ));
+
+    wait_for_http_host(server_addr, "test.example.com", "").await;
+
+    // Case 1: Minimal reproduction payload (non-UTF-8 bytes in the same packet).
+    let binary_body: Vec<u8> = b"\xff\xfe\x80\x81".to_vec();
+    let mut payload = format!(
+        "POST /health HTTP/1.1\r\nHost: test.example.com\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        binary_body.len()
+    )
+    .into_bytes();
+    payload.extend_from_slice(&binary_body);
+
+    let mut stream = TcpStream::connect(server_addr).await.unwrap();
+    stream.write_all(&payload).await.unwrap();
+    let mut resp = Vec::new();
+    timeout(Duration::from_secs(3), stream.read_to_end(&mut resp))
+        .await
+        .expect("read timed out")
+        .expect("read failed");
+    let hdr_end = resp.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+    assert_eq!(&resp[hdr_end..], binary_body.as_slice());
+
+    // Case 2: Simulated multipart/form-data WAV upload with arbitrary non-UTF-8 bytes.
+    let mut wav_multipart = Vec::new();
+    wav_multipart.extend_from_slice(
+        b"--boundary\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.wav\"\r\nContent-Type: audio/wav\r\n\r\nRIFF\x24\x00\x00\x00WAVEfmt \xff\xfe\x00\x80\x81\x99\r\n--boundary--\r\n",
+    );
+    let mut mp_payload = format!(
+        "POST /upload HTTP/1.1\r\nhost: TEST.EXAMPLE.COM:8080\r\nContent-Length: {}\r\n\r\n",
+        wav_multipart.len()
+    )
+    .into_bytes();
+    mp_payload.extend_from_slice(&wav_multipart);
+
+    let mut stream2 = TcpStream::connect(server_addr).await.unwrap();
+    stream2.write_all(&mp_payload).await.unwrap();
+    let mut resp2 = Vec::new();
+    timeout(Duration::from_secs(3), stream2.read_to_end(&mut resp2))
+        .await
+        .expect("read timed out")
+        .expect("read failed");
+    let hdr_end2 = resp2.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+    assert_eq!(&resp2[hdr_end2..], wav_multipart.as_slice());
+
+    // Case 3: Split header chunks including splitting `\r\n\r\n` across writes.
+    let mut stream3 = TcpStream::connect(server_addr).await.unwrap();
+    stream3
+        .write_all(b"POST /split HTTP/1.1\r\n")
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(15)).await;
+    stream3
+        .write_all(b"HOST: test.example.com\r\nContent-Length: 4\r\n\r")
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(15)).await;
+    stream3.write_all(b"\n\xff\xfe\x80\x81").await.unwrap();
+    let mut resp3 = Vec::new();
+    timeout(Duration::from_secs(3), stream3.read_to_end(&mut resp3))
+        .await
+        .expect("read timed out")
+        .expect("read failed");
+    let hdr_end3 = resp3.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+    assert_eq!(&resp3[hdr_end3..], b"\xff\xfe\x80\x81");
+
+    // Case 4: Empty connection closing immediately is safely dropped.
+    let empty_stream = TcpStream::connect(server_addr).await.unwrap();
+    drop(empty_stream);
+
+    server_task.abort();
+    client.abort();
+}
