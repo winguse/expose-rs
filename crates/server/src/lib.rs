@@ -12,7 +12,7 @@ use ring::hmac;
 use std::{
     collections::HashMap,
     sync::{
-        atomic::{AtomicU32, AtomicU64, Ordering},
+        atomic::{AtomicU32, Ordering},
         Arc,
     },
     time::Duration,
@@ -64,9 +64,14 @@ struct TunnelSlot {
     conn_map: ConnMap,
 }
 
+#[derive(Default)]
+struct TunnelRegistry {
+    next_session: u64,
+    slots: HashMap<String, TunnelSlot>,
+}
+
 struct AppState {
-    tunnels: Mutex<HashMap<String, TunnelSlot>>,
-    next_session: AtomicU64,
+    tunnels: Mutex<TunnelRegistry>,
     next_id: AtomicU32,
     secret_token: String,
     config: CapacityConfig,
@@ -92,8 +97,7 @@ enum ProxyMsg {
 impl AppState {
     fn new(secret_token: String, server_config: ServerConfig) -> Self {
         AppState {
-            tunnels: Mutex::new(HashMap::new()),
-            next_session: AtomicU64::new(0),
+            tunnels: Mutex::new(TunnelRegistry::default()),
             next_id: AtomicU32::new(1),
             secret_token,
             config: server_config.capacity,
@@ -283,31 +287,30 @@ async fn handle_tunnel(stream: TcpStream, state: Arc<AppState>) {
     let (mut ws_tx, mut ws_rx) = ws.split();
     let (tunnel_tx, mut tunnel_rx) = mpsc::unbounded_channel::<Message>();
 
-    // Register this tunnel and record our session ID.
-    // Incrementing the session counter atomically lets cleanup distinguish
-    // itself from a newer tunnel that may have registered in the meantime.
+    // Register this tunnel and record our session ID under the registry lock.
+    // Incrementing the session counter under the lock lets cleanup distinguish
+    // itself from a newer tunnel that may have registered in the meantime,
+    // without requiring 64-bit atomics on 32-bit targets.
     //
     // The counter is u64 and increments once per tunnel connection.  Overflow would
     // require ~1.8 × 10¹⁹ reconnections — practically impossible — but note that if
     // it ever did wrap around exactly to a previous value the stale-cleanup guard
     // would fail to protect that specific session.  The wrapping_add is intentional
     // to avoid a panic in debug builds.
-    let my_session = state
-        .next_session
-        .fetch_add(1, Ordering::Relaxed)
-        .wrapping_add(1);
     let conn_map: ConnMap = Arc::new(Mutex::new(HashMap::new()));
-    let old_conn_map = {
+    let (my_session, old_conn_map) = {
         let mut guard = state.tunnels.lock().await;
-        let old = guard.insert(
+        guard.next_session = guard.next_session.wrapping_add(1);
+        let session = guard.next_session;
+        let old = guard.slots.insert(
             domain_key.clone(),
             TunnelSlot {
-                session: my_session,
+                session,
                 tx: tunnel_tx.clone(),
                 conn_map: Arc::clone(&conn_map),
             },
         );
-        old.map(|slot| slot.conn_map)
+        (session, old.map(|slot| slot.conn_map))
         // guard is dropped here — old conn_map is cleared without holding the tunnels lock
     };
     if let Some(old_map) = old_conn_map {
@@ -397,10 +400,11 @@ async fn handle_tunnel(stream: TcpStream, state: Arc<AppState>) {
     let was_active = {
         let mut guard = state.tunnels.lock().await;
         if guard
+            .slots
             .get(&domain_key)
             .is_some_and(|slot| slot.session == my_session)
         {
-            guard.remove(&domain_key);
+            guard.slots.remove(&domain_key);
             true
         } else {
             false
@@ -498,7 +502,7 @@ async fn handle_proxy_with_host(
 
     let (tunnel_tx, conn_map) = {
         let guard = state.tunnels.lock().await;
-        match guard.get(&domain_key) {
+        match guard.slots.get(&domain_key) {
             Some(slot) => (slot.tx.clone(), Arc::clone(&slot.conn_map)),
             None => {
                 if state.multi_domain {
