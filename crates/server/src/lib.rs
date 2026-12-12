@@ -210,10 +210,8 @@ async fn handle_connection(stream: TcpStream, state: Arc<AppState>, tunnel_prefi
 
     let is_tunnel = req.method == "GET"
         && req.is_websocket_upgrade
-        && req
-            .path
-            .strip_prefix('/')
-            .is_some_and(|tok| verify_domain_token(&state.secret_token, &req.host, tok));
+        && parse_tunnel_target(&req.path, &req.host)
+            .is_some_and(|(tok, domain)| verify_domain_token(&state.secret_token, &domain, &tok));
 
     if is_tunnel {
         handle_tunnel(stream, state).await;
@@ -229,22 +227,21 @@ async fn handle_tunnel(stream: TcpStream, state: Arc<AppState>) {
         let mut extracted_host: Option<String> = None;
         let secret_token = state.secret_token.clone();
         let ws = match accept_hdr_async(stream, |req: &Request, resp: Response| {
-            let host_opt = req
+            let host_header = req
                 .headers()
                 .get("host")
                 .and_then(|v| v.to_str().ok())
-                .and_then(normalize_host);
+                .unwrap_or("");
 
-            let token_opt = req.uri().path().strip_prefix('/');
-
-            match (host_opt, token_opt) {
-                (Some(host), Some(token)) if verify_domain_token(&secret_token, &host, token) => {
-                    extracted_host = Some(host);
+            match parse_tunnel_target(req.uri().path(), host_header) {
+                Some((token, domain)) if verify_domain_token(&secret_token, &domain, &token) => {
+                    extracted_host = Some(domain);
                     Ok(resp)
                 }
-                (None, _) => {
+                None => {
                     let mut err_resp = ErrorResponse::new(Some(
-                        "Missing or invalid Host header for multi-domain tunnel".to_string(),
+                        "Missing or invalid Host header / expose domain for multi-domain tunnel"
+                            .to_string(),
                     ));
                     *err_resp.status_mut() = StatusCode::BAD_REQUEST;
                     Err(err_resp)
@@ -648,6 +645,31 @@ async fn handle_proxy_with_host(
 
 // ── HTTP Host extraction helpers ─────────────────────────────────────────────
 
+/// Parse `(token, normalized_expose_domain)` from a WebSocket upgrade request.
+///
+/// Supports two path formats:
+/// - `/<token>/<expose-domain>` (uses `<expose-domain>` explicitly, ignoring `Host`)
+/// - `/<token>` (falls back to the normalized `Host` header)
+fn parse_tunnel_target(path: &str, host_header: &str) -> Option<(String, String)> {
+    let trimmed = path.strip_prefix('/')?;
+    if trimmed.is_empty() {
+        return None;
+    }
+    match trimmed.split_once('/') {
+        Some((token, domain)) => {
+            if token.is_empty() || domain.is_empty() || domain.contains('/') {
+                return None;
+            }
+            let normalized_domain = normalize_host(domain)?;
+            Some((token.to_string(), normalized_domain))
+        }
+        None => {
+            let normalized_domain = normalize_host(host_header)?;
+            Some((trimmed.to_string(), normalized_domain))
+        }
+    }
+}
+
 /// Normalize a `Host` header value by stripping any `:port` suffix and
 /// lowercasing. Supports bracketed IPv6 literals like `[::1]:8080`.
 fn normalize_host(raw: &str) -> Option<String> {
@@ -872,5 +894,29 @@ mod tests {
         assert!(!verify_domain_token("master-secret", "b.example.com", &tok_a));
         assert!(!verify_domain_token("wrong-secret", "a.example.com", &tok_a));
         assert!(!verify_domain_token("master-secret", "a.example.com", "short"));
+    }
+
+    #[test]
+    fn parse_tunnel_target_supports_explicit_domain_and_host_fallback() {
+        assert_eq!(
+            parse_tunnel_target("/tok123/Expose-Domain.Example.COM", "connect.example.com:8080"),
+            Some((
+                "tok123".to_string(),
+                "expose-domain.example.com".to_string()
+            ))
+        );
+        assert_eq!(
+            parse_tunnel_target("/tok123", "a.example.com:8080"),
+            Some(("tok123".to_string(), "a.example.com".to_string()))
+        );
+        assert_eq!(parse_tunnel_target("/", "a.example.com"), None);
+        assert_eq!(
+            parse_tunnel_target("/tok123/", "connect.example.com"),
+            None
+        );
+        assert_eq!(
+            parse_tunnel_target("/tok123/a.example.com/extra", "connect.example.com"),
+            None
+        );
     }
 }

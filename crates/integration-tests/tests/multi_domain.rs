@@ -327,3 +327,54 @@ async fn test_multi_domain_rejects_master_secret_and_cross_domain_token() {
     raw_client.abort();
     cross_client.abort();
 }
+
+#[tokio::test]
+async fn test_multi_domain_explicit_expose_domain_in_path() {
+    let upstream = start_http_upstream("from-explicit-domain").await;
+    let secret = "explicit-secret".to_string();
+
+    let server_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let server_addr = server_listener.local_addr().unwrap();
+
+    let server_task = tokio::spawn(expose_server::run_server_with_config(
+        server_listener,
+        secret.clone(),
+        expose_server::ServerConfig {
+            multi_domain: true,
+            ..Default::default()
+        },
+    ));
+    tokio::time::sleep(Duration::from_millis(20)).await;
+
+    // Client connects using connect-domain.example.com in Host, but specifies
+    // expose-domain.example.com in the WebSocket URL path.
+    let tok = expose_server::derive_domain_token(&secret, "expose-domain.example.com");
+    let client = tokio::spawn(expose_client::run_client_once_over_tcp(
+        server_addr,
+        format!(
+            "ws://connect-domain.example.com:{}/{}/expose-domain.example.com",
+            server_addr.port(),
+            tok
+        ),
+        upstream.to_string(),
+        expose_client::CapacityConfig::default(),
+        expose_client::HeartbeatConfig::default(),
+    ));
+
+    wait_for_http_host(
+        server_addr,
+        "expose-domain.example.com",
+        "from-explicit-domain",
+    )
+    .await;
+
+    // Requests to connect-domain.example.com must NOT be served by this tunnel.
+    assert!(
+        send_http_request(server_addr, "connect-domain.example.com")
+            .await
+            .is_none()
+    );
+
+    server_task.abort();
+    client.abort();
+}

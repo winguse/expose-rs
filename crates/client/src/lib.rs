@@ -55,6 +55,30 @@ pub async fn run_client_once(server_url: String, upstream: String) {
     .await;
 }
 
+/// Connect to `server_url` and relay connections to `upstream`, reconnecting
+/// with exponential backoff whenever the WebSocket connection closes.
+pub async fn run_client_loop(
+    server_url: String,
+    upstream: String,
+    channel_config: CapacityConfig,
+    heartbeat_config: HeartbeatConfig,
+) {
+    let mut backoff = std::time::Duration::from_secs(1);
+    loop {
+        info!("Connecting to server: {} -> {}", server_url, upstream);
+        run_client_once_with_channel_config(
+            server_url.clone(),
+            upstream.clone(),
+            channel_config,
+            heartbeat_config,
+        )
+        .await;
+        warn!("Disconnected from server {}, reconnecting...", server_url);
+        tokio::time::sleep(backoff).await;
+        backoff = (backoff * 2).min(std::time::Duration::from_secs(60));
+    }
+}
+
 /// Connect to the expose-rs server once and relay connections to `upstream`,
 /// using explicit per-connection in-flight limits and heartbeat settings.
 pub async fn run_client_once_with_channel_config(

@@ -303,3 +303,110 @@ async fn process_client_starts_before_server() {
 
     assert_eq!(buf, payload);
 }
+
+/// A single `expose-client` process exposes two different upstreams to two
+/// different domains via `ws://<connect>/<token>/<expose-domain>` against
+/// `expose-server --multi-domain`.
+#[tokio::test]
+async fn process_multi_domain_multiple_upstreams() {
+    async fn start_http_upstream(body: &'static str) -> SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                match listener.accept().await {
+                    Ok((mut stream, _)) => {
+                        tokio::spawn(async move {
+                            let mut buf = [0u8; 4096];
+                            let _ = stream.read(&mut buf).await;
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                body.len(),
+                                body
+                            );
+                            let _ = stream.write_all(resp.as_bytes()).await;
+                            let _ = stream.shutdown().await;
+                        });
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        addr
+    }
+
+    async fn send_http(server_addr: SocketAddr, host: &str) -> Option<String> {
+        let mut stream = TcpStream::connect(server_addr).await.ok()?;
+        let req = format!("GET / HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n");
+        stream.write_all(req.as_bytes()).await.ok()?;
+        let mut resp = Vec::new();
+        match timeout(Duration::from_secs(2), stream.read_to_end(&mut resp)).await {
+            Ok(Ok(n)) if n > 0 => Some(String::from_utf8_lossy(&resp).into_owned()),
+            _ => None,
+        }
+    }
+
+    let (server_bin, client_bin) = ensure_binaries();
+    let upstream_a = start_http_upstream("upstream-a").await;
+    let upstream_b = start_http_upstream("upstream-b").await;
+
+    // Reserve a free port for expose-server.
+    let port_str = {
+        let l = StdTcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().port().to_string()
+    };
+    let server_addr: SocketAddr = format!("127.0.0.1:{port_str}").parse().unwrap();
+
+    let _server_proc = Process::spawn(
+        &server_bin,
+        &[
+            "--host",
+            "127.0.0.1",
+            "--port",
+            &port_str,
+            "--secret-token",
+            SECRET,
+            "--multi-domain",
+        ],
+    );
+
+    let tok_a = expose_server::derive_domain_token(SECRET, "a.example.com");
+    let tok_b = expose_server::derive_domain_token(SECRET, "b.example.com");
+    let ws_a = format!("ws://{server_addr}/{tok_a}/a.example.com");
+    let ws_b = format!("ws://{server_addr}/{tok_b}/b.example.com");
+    let up_a = upstream_a.to_string();
+    let up_b = upstream_b.to_string();
+
+    let _client_proc = Process::spawn(
+        &client_bin,
+        &[
+            "--server",
+            &ws_a,
+            "--upstream",
+            &up_a,
+            "--server",
+            &ws_b,
+            "--upstream",
+            &up_b,
+        ],
+    );
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if tokio::time::Instant::now() >= deadline {
+            panic!("Multi-upstream client tunnels did not become ready within 5 s");
+        }
+        let ok_a = send_http(server_addr, "a.example.com")
+            .await
+            .is_some_and(|r| r.ends_with("upstream-a"));
+        let ok_b = send_http(server_addr, "b.example.com")
+            .await
+            .is_some_and(|r| r.ends_with("upstream-b"));
+        if ok_a && ok_b {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    assert!(send_http(server_addr, "c.example.com").await.is_none());
+}

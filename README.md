@@ -48,8 +48,8 @@ expose-client --server wss://yourserver/mysecret --upstream localhost:3000
 
 | Flag         | Default    | Description                              |
 |--------------|------------|------------------------------------------|
-| `--server`   | (required) | Tunnel WebSocket URL (`ws://` or `wss://`) |
-| `--upstream` | (required) | Upstream TCP address (`host:port`)       |
+| `--server`   | (required) | Tunnel WebSocket URL (`ws://` or `wss://`). Repeat with `--upstream` for multiple upstreams |
+| `--upstream` | (required) | Upstream TCP address (`host:port`), paired positionally with `--server` |
 
 ## Design
 

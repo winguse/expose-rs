@@ -6,8 +6,8 @@
 expose-client [OPTIONS]
 
 Options:
-  --server <URL>                               Tunnel server WebSocket URL [required]
-  --upstream <ADDR>                            Upstream TCP address [required]
+  --server <URL>                               Tunnel server WebSocket URL (repeat with --upstream for multiple tunnels) [required]
+  --upstream <ADDR>                            Upstream TCP address (paired positionally with --server) [required]
   --max-pending-messages-per-connection <N>    Max DATA frames upstream→tunnel until server ACK [default: 256]
 ```
 
