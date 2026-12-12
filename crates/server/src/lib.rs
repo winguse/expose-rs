@@ -226,6 +226,7 @@ async fn handle_tunnel(stream: TcpStream, state: Arc<AppState>) {
     let (ws, domain_key) = if state.multi_domain {
         let mut extracted_host: Option<String> = None;
         let secret_token = state.secret_token.clone();
+        #[allow(clippy::result_large_err)]
         let ws = match accept_hdr_async(stream, |req: &Request, resp: Response| {
             let host_header = req
                 .headers()
