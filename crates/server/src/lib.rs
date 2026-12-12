@@ -1,3 +1,4 @@
+use data_encoding::HEXLOWER;
 use expose_common::{
     acquire_permit, apply_flow_ack, semaphore_for_limit, Frame, ACK_BATCH_SIZE, FRAME_ACK,
     FRAME_CLOSE, FRAME_DATA, FRAME_WRITE_ERROR,
@@ -6,7 +7,6 @@ pub use expose_common::{
     CapacityConfig, HeartbeatConfig, DEFAULT_HEARTBEAT_INTERVAL_SECS, DEFAULT_HEARTBEAT_MAX_MISSED,
     DEFAULT_MAX_PENDING_MESSAGES_PER_CONNECTION,
 };
-use data_encoding::HEXLOWER;
 use futures_util::{SinkExt, StreamExt};
 use ring::hmac;
 use std::{
@@ -247,8 +247,7 @@ async fn handle_tunnel(stream: TcpStream, state: Arc<AppState>) {
                     Err(err_resp)
                 }
                 _ => {
-                    let mut err_resp =
-                        ErrorResponse::new(Some("Invalid domain token".to_string()));
+                    let mut err_resp = ErrorResponse::new(Some("Invalid domain token".to_string()));
                     *err_resp.status_mut() = StatusCode::UNAUTHORIZED;
                     Err(err_resp)
                 }
@@ -890,16 +889,35 @@ mod tests {
         assert_eq!(tok_a, tok_a_upper_port);
         assert_ne!(tok_a, tok_b);
 
-        assert!(verify_domain_token("master-secret", "a.example.com", &tok_a));
-        assert!(!verify_domain_token("master-secret", "b.example.com", &tok_a));
-        assert!(!verify_domain_token("wrong-secret", "a.example.com", &tok_a));
-        assert!(!verify_domain_token("master-secret", "a.example.com", "short"));
+        assert!(verify_domain_token(
+            "master-secret",
+            "a.example.com",
+            &tok_a
+        ));
+        assert!(!verify_domain_token(
+            "master-secret",
+            "b.example.com",
+            &tok_a
+        ));
+        assert!(!verify_domain_token(
+            "wrong-secret",
+            "a.example.com",
+            &tok_a
+        ));
+        assert!(!verify_domain_token(
+            "master-secret",
+            "a.example.com",
+            "short"
+        ));
     }
 
     #[test]
     fn parse_tunnel_target_supports_explicit_domain_and_host_fallback() {
         assert_eq!(
-            parse_tunnel_target("/tok123/Expose-Domain.Example.COM", "connect.example.com:8080"),
+            parse_tunnel_target(
+                "/tok123/Expose-Domain.Example.COM",
+                "connect.example.com:8080"
+            ),
             Some((
                 "tok123".to_string(),
                 "expose-domain.example.com".to_string()
@@ -910,10 +928,7 @@ mod tests {
             Some(("tok123".to_string(), "a.example.com".to_string()))
         );
         assert_eq!(parse_tunnel_target("/", "a.example.com"), None);
-        assert_eq!(
-            parse_tunnel_target("/tok123/", "connect.example.com"),
-            None
-        );
+        assert_eq!(parse_tunnel_target("/tok123/", "connect.example.com"), None);
         assert_eq!(
             parse_tunnel_target("/tok123/a.example.com/extra", "connect.example.com"),
             None

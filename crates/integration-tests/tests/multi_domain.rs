@@ -369,11 +369,9 @@ async fn test_multi_domain_explicit_expose_domain_in_path() {
     .await;
 
     // Requests to connect-domain.example.com must NOT be served by this tunnel.
-    assert!(
-        send_http_request(server_addr, "connect-domain.example.com")
-            .await
-            .is_none()
-    );
+    assert!(send_http_request(server_addr, "connect-domain.example.com")
+        .await
+        .is_none());
 
     server_task.abort();
     client.abort();
